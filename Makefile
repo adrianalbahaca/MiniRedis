@@ -1,22 +1,41 @@
 CC := clang
-FLAGS := -g -Iinclude -std=c99 -Werror -Wall -Wextra -Wpedantic
-SRC_DIR = src
+CFLAGS := -Wall -Werror -Wextra -Iinclude -std=c11 -MMD -MP
+LDFLAGS := -pthread
+
+SRC_DIR := src
 BUILD_DIR := build
-SRC := $(shell find src -name '*.c')
-OBJS := $(patsubst src/%.c, $(BUILD_DIR)/%.o, $(SRC))
+TARGET := server
 
-TARGET := main
+SRCS := $(shell find $(SRC_DIR) -name '*.c')
+OBJS := $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
+DEPS := $(OBJS:.o=.d)
 
-.PHONY := clean run-server
+.PHONY: all debug tsan clean run
 
+all: CFLAGS += -O2
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CC) $(FLAGS) $^ -o $@
+debug: CFLAGS += -O0 -g -fsanitize=address,undefined
+debug: LDFLAGS += -fsanitize=address,undefined
+debug: $(TARGET)
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
-	mkdir -p $(BUILD_DIR)
-	$(CC) $(FLAGS) -c $< -o $@
+tsan: CFLAGS += -O1 -g -fsanitize=thread
+tsan: LDFLAGS += -fsanitize=thread
+tsan: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR):
+	mkdir -p $@
+
+run: all
+	./$(TARGET)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(DEPS)
