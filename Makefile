@@ -1,5 +1,5 @@
 CC := clang
-CFLAGS := -Wall -Werror -Wextra -Iinclude -std=c11 -MMD -MP
+CFLAGS := -Wall -Werror -Wextra -Iinclude -std=c11 -MMD -MP 
 LDFLAGS := -pthread
 
 SRC_DIR := src
