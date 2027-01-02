@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define MAX_BUFF 2056
+
 // Conexiones
 
 typedef struct {

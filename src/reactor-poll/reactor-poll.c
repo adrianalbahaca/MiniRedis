@@ -11,6 +11,49 @@
 
 #define MAX_EVENTS 10
 
+typedef enum { RS_OK, RS_FULL, RS_ERROR, RS_CLOSED } ReadSocketStatus;
+
+ReadSocketStatus read_socket(Conn *c) {
+  ssize_t n;
+  while (true) {
+    if (c->readLen == 0) {
+      c->readBuf = malloc(sizeof(char) * MAX_BUFF);
+      if (c->readBuf == NULL) {
+        LOG(LOG_WARN, "Error en malloc(readBuf)");
+        return RS_ERROR;
+      }
+      c->readCap = MAX_BUFF;
+    }
+
+    if (c->readLen == c->readCap)
+      // Buffer lleno. Necesario redimensionar
+      return RS_FULL;
+
+    n = read(c->fd, c->readBuf += c->readLen, c->readCap - c->readLen);
+
+    if (n > 0) {
+      // Se leyó contenido. Se repite el ciclo
+      c->readLen += n;
+      continue;
+    }
+
+    if (n == 0) {
+      // Se cerró el cliente
+      return RS_CLOSED;
+    }
+
+    if (errno == EINTR)
+      // Reintentar
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      // Se leyó todo el contenido
+      return RS_OK;
+
+    // Ocurrió un error
+    return RS_ERROR;
+  }
+}
+
 int create_listen_socket(uint16_t port) {
 
   int listensock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -158,7 +201,7 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
 
           conn_table_insert(t, newconn);
 
-          ev.events = EPOLLIN;
+          ev.events = EPOLLIN | EPOLLONESHOT;
           ev.data.fd = newconn->fd;
 
           if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, newconn->fd, &ev) == -1) {
@@ -180,7 +223,58 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
          * TODO: Descargar la cola de salida y mandar mensajes
          */
       } else {
-        
+        Conn *readconn = conn_table_search(t, events[n].data.fd);
+        if (readconn == NULL) {
+          // Conexión no registrada. Se habrá cerrado
+          LOG(LOG_WARN, "La conexión no está más en la tabla");
+          continue;
+        }
+        ReadSocketStatus status;
+        status = read_socket(readconn);
+        switch (status) {
+        case RS_OK:
+          // Se leyó lo recibido por el socket
+          /**
+           * TODO: Procesar el mensaje y el comando dado
+           */
+          break;
+        case RS_CLOSED:
+          // El cliente cerró la conexión. Por ahora, se va a cerrar el socket
+          // inmediatamente
+          if (epoll_ctl(r->epfd, EPOLL_CTL_DEL, readconn->fd, NULL) == -1) {
+            LOG_ERRNO("epoll_ctl(DEL, readconn->fd)");
+            conn_table_free(t);
+            conn_free(listenconn);
+            reactor_free(r);
+            exit(EXIT_FAILURE);
+          }
+
+          conn_table_remove(t, readconn->fd);
+          conn_free(readconn);
+          break;
+        case RS_ERROR:
+          if (errno == ECONNRESET || errno == ETIMEDOUT ||
+              errno == EHOSTUNREACH || errno == ENOMEM) {
+            // Acá son errores de la conexión. Se cierra y se continúa
+            conn_table_remove(t, readconn->fd);
+            conn_free(readconn);
+          } else {
+            // Error de invariante. Algo salió mal
+            // Se explota el programa
+            LOG(LOG_ERROR, "Error de invariante");
+            conn_table_free(t);
+            conn_free(listenconn);
+            reactor_free(r);
+            exit(EXIT_FAILURE);
+          }
+          break;
+        case RS_FULL:
+          // No hay espacio en el buffer. Se tiene que guardar e intentar más
+          // tarde
+          break;
+        default:
+          break;
+        }
       }
     }
   }
