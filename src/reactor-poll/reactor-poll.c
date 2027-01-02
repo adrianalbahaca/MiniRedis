@@ -3,6 +3,7 @@
 #include "log.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -25,11 +26,13 @@ ReadSocketStatus read_socket(Conn *c) {
       c->readCap = MAX_BUFF;
     }
 
-    if (c->readLen == c->readCap)
-      // Buffer lleno. Necesario redimensionar
+    if (c->readLen == c->readCap) {
+      LOG(LOG_INFO, "Buffer lleno");
       return RS_FULL;
+    }
+    // Buffer lleno. Necesario redimensionar
 
-    n = read(c->fd, c->readBuf += c->readLen, c->readCap - c->readLen);
+    n = read(c->fd, c->readBuf + c->readLen, c->readCap - c->readLen);
 
     if (n > 0) {
       // Se leyó contenido. Se repite el ciclo
@@ -47,7 +50,8 @@ ReadSocketStatus read_socket(Conn *c) {
       continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK)
       // Se leyó todo el contenido
-      return RS_OK;
+      LOG(LOG_DEBUG, "Contenido leído");
+    return RS_OK;
 
     // Ocurrió un error
     return RS_ERROR;
@@ -92,7 +96,7 @@ struct Reactor {
   int epfd;
 };
 
-uint64_t id = 0;
+uint64_t id = 1;
 
 Reactor *reactor_create(CQueue *cola_entrada, CQueue *cola_salida, int efd) {
   Reactor *r = malloc(sizeof(Reactor));
@@ -113,7 +117,7 @@ Reactor *reactor_create(CQueue *cola_entrada, CQueue *cola_salida, int efd) {
   r->epfd = epfd;
 
   struct epoll_event ev;
-  ev.data.fd = efd;
+  ev.data.u64 = 0;
   ev.events = EPOLLIN;
 
   if (epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev) == -1) {
@@ -149,7 +153,7 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
 
   struct epoll_event ev;
   ev.events = EPOLLIN;
-  ev.data.fd = listenconn->fd;
+  ev.data.u64 = listenconn->id;
 
   if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, listenconn->fd, &ev) == -1) {
     LOG_ERRNO("epoll_ctl(ADD, listenconn->fd)");
@@ -173,7 +177,8 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
     }
     for (int n = 0; n < nfds; n++) {
 
-      if (events[n].data.fd == listenconn->fd) {
+      if (events[n].data.u64 == listenconn->id) {
+        LOG(LOG_INFO, "Nueva conexión inminente");
         int newsock;
         Conn *newconn;
 
@@ -199,10 +204,12 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
             return;
           }
 
-          conn_table_insert(t, newconn);
+          if (!conn_table_insert(t, newconn)) {
+            LOG(LOG_DEBUG, "No se insertó en la tabla");
+          }
 
           ev.events = EPOLLIN | EPOLLONESHOT;
-          ev.data.fd = newconn->fd;
+          ev.data.u64 = newconn->id;
 
           if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, newconn->fd, &ev) == -1) {
             if (errno == ENOMEM || errno == ENOSPC) {
@@ -218,12 +225,14 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
         }
       }
 
-      else if (events[n].data.fd == r->efd) {
+      else if (events[n].data.u64 == 0) {
+        LOG(LOG_INFO, "Cola de salida llena");
         /**
          * TODO: Descargar la cola de salida y mandar mensajes
          */
       } else {
-        Conn *readconn = conn_table_search(t, events[n].data.fd);
+        LOG(LOG_INFO, "Mensaje inminente de cliente");
+        Conn *readconn = conn_table_search(t, events[n].data.u64);
         if (readconn == NULL) {
           // Conexión no registrada. Se habrá cerrado
           LOG(LOG_WARN, "La conexión no está más en la tabla");
@@ -237,6 +246,8 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
           /**
            * TODO: Procesar el mensaje y el comando dado
            */
+          fprintf(stdout, "Msg: %.*s\n", (int)readconn->readLen, readconn->readBuf);
+          LOG(LOG_DEBUG, "Estatus de lectura: RS_OK");
           break;
         case RS_CLOSED:
           // El cliente cerró la conexión. Por ahora, se va a cerrar el socket
@@ -251,12 +262,13 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
 
           conn_table_remove(t, readconn->fd);
           conn_free(readconn);
+          LOG(LOG_DEBUG, "Estatus de lectura: RS_CLOSED");
           break;
         case RS_ERROR:
           if (errno == ECONNRESET || errno == ETIMEDOUT ||
               errno == EHOSTUNREACH || errno == ENOMEM) {
             // Acá son errores de la conexión. Se cierra y se continúa
-            conn_table_remove(t, readconn->fd);
+            conn_table_remove(t, readconn->id);
             conn_free(readconn);
           } else {
             // Error de invariante. Algo salió mal
@@ -269,8 +281,51 @@ void reactor_use(Reactor *r, ConnTable *t, uint16_t port) {
           }
           break;
         case RS_FULL:
-          // No hay espacio en el buffer. Se tiene que guardar e intentar más
-          // tarde
+          // Buffer lleno. Se expande e inserta de vuelta en epoll para intentar
+          // de nuevo
+
+          ev.events = EPOLLIN | EPOLLONESHOT;
+          ev.data.u64 = readconn->id;
+
+          if ((readconn->readCap * 2) >= MAX_TOTAL) {
+            // El buffer ya es demasiado grande!!. QUE CHUCHAS ESTÁ MANDANDO EL
+            // CLIENTE Bombardea la conexión
+            if (epoll_ctl(r->epfd, EPOLL_CTL_DEL, readconn->fd, NULL) == -1) {
+              LOG_ERRNO("epoll_ctl(DEL, readconn->fd)");
+              conn_table_free(t);
+              conn_free(listenconn);
+              reactor_free(r);
+              exit(EXIT_FAILURE);
+            }
+            conn_table_remove(t, readconn->id);
+          } else {
+            // Se redimensiona el buffer y mitiga errores si es necesario
+            readconn->readCap *= 2;
+            if (readconn->readCap > MAX_TOTAL)
+              readconn->readCap = MAX_TOTAL;
+
+            char *newspace = realloc(readconn->readBuf, readconn->readCap);
+            if (newspace == NULL) {
+              // No es posible redimensionar. Intentar más tarde
+              if (epoll_ctl(r->epfd, EPOLL_CTL_MOD, readconn->fd, &ev) == -1) {
+                LOG_ERRNO("epoll_ctl(MOD, readconn->fd)");
+                conn_table_free(t);
+                conn_free(listenconn);
+                reactor_free(r);
+                exit(EXIT_FAILURE);
+              }
+            }
+            readconn->readBuf = newspace;
+
+            if (epoll_ctl(r->epfd, EPOLL_CTL_MOD, readconn->fd, &ev) == -1) {
+              LOG_ERRNO("epoll_ctl(MOD, readconn->fd)");
+              conn_table_free(t);
+              conn_free(listenconn);
+              reactor_free(r);
+              exit(EXIT_FAILURE);
+            }
+          }
+          LOG(LOG_DEBUG, "Estatus de lectura: RS_FULL");
           break;
         default:
           break;

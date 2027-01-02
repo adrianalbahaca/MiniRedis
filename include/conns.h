@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 #define MAX_BUFF 2056
+#define MAX_TOTAL (MAX_BUFF * 10)
 
 // Conexiones
 
